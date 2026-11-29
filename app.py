@@ -13,38 +13,62 @@ SERIES = {'GDPC1':'Real GDP','UNRATE':'Unemployment','PCEPI':'PCE prices','M2SL'
 SOURCES = {'GDPC1':'BEA','UNRATE':'BLS','PCEPI':'BEA','M2SL':'Federal Reserve','FEDFUNDS':'Federal Reserve','DGS10':'Federal Reserve / Treasury','MTSO133FMS':'U.S. Treasury','GDP':'BEA','DTWEXBGS':'Federal Reserve'}
 
 def fetch_series(sid):
-    session = requests.Session()
-    retry = Retry(total=3, connect=3, read=3, backoff_factor=1.5, status_forcelist=[429,500,502,503,504])
-    session.mount('https://', HTTPAdapter(max_retries=retry))
-    response = session.get('https://fred.stlouisfed.org/graph/fredgraph.csv', params={'id':sid}, timeout=(10,45), headers={'User-Agent':'Mozilla/5.0'})
-    response.raise_for_status()
-    df = pd.read_csv(io.StringIO(response.text))
-    if 'observation_date' in df.columns:
-        df = df.rename(columns={'observation_date':'DATE'})
-    if 'DATE' not in df.columns or sid not in df.columns:
-        raise ValueError(f'Unexpected source format for {sid}: {list(df.columns)}')
-    df['DATE'] = pd.to_datetime(df['DATE'])
-    df[sid] = pd.to_numeric(df[sid], errors='coerce')
-    s = df.set_index('DATE')[sid].dropna().sort_index()
-    if s.empty:
-        raise ValueError(f'No observations returned for {sid}')
-    return sid, s
+    """Use a public FRED-data mirror first, then FRED's CSV endpoint."""
+    errors = []
+    # DBnomics redistributes the FRED observations, preserving FRED series IDs.
+    try:
+        url = f'https://api.db.nomics.world/v22/series/FRED/{sid}'
+        r = requests.get(url, params={'observations': '1'}, timeout=(5, 12))
+        r.raise_for_status()
+        docs = r.json()['series']['docs']
+        if not docs:
+            raise ValueError('Series missing from mirror')
+        doc = docs[0]
+        dates = pd.to_datetime(doc['period'], errors='coerce')
+        values = pd.to_numeric(pd.Series(doc['value']), errors='coerce')
+        series = pd.Series(values.to_numpy(), index=dates, name=sid).dropna().sort_index()
+        if not series.empty:
+            return sid, series, 'DBnomics (FRED mirror)'
+        raise ValueError('No numeric observations')
+    except Exception as exc:
+        errors.append(f'DBnomics: {exc}')
+
+    try:
+        r = requests.get('https://fred.stlouisfed.org/graph/fredgraph.csv',
+                         params={'id': sid}, timeout=(5, 12),
+                         headers={'User-Agent': 'Mozilla/5.0'})
+        r.raise_for_status()
+        df = pd.read_csv(io.StringIO(r.text))
+        if 'observation_date' in df.columns:
+            df = df.rename(columns={'observation_date': 'DATE'})
+        if 'DATE' not in df.columns or sid not in df.columns:
+            raise ValueError(f'Unexpected columns: {list(df.columns)}')
+        dates = pd.to_datetime(df['DATE'], errors='coerce')
+        values = pd.to_numeric(df[sid], errors='coerce')
+        series = pd.Series(values.to_numpy(), index=dates, name=sid).dropna().sort_index()
+        if series.empty:
+            raise ValueError('No numeric observations')
+        return sid, series, 'FRED CSV'
+    except Exception as exc:
+        errors.append(f'FRED: {exc}')
+    raise RuntimeError('; '.join(errors))
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_all():
-    result, errors = {}, {}
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = {executor.submit(fetch_series, sid):sid for sid in SERIES}
+    result, errors, routes = {}, {}, {}
+    with ThreadPoolExecutor(max_workers=9) as executor:
+        futures = {executor.submit(fetch_series, sid): sid for sid in SERIES}
         for future in as_completed(futures):
             sid = futures[future]
             try:
-                key, series = future.result()
+                key, series, route = future.result()
                 result[key] = series
+                routes[key] = route
             except Exception as exc:
                 errors[sid] = str(exc)
     if errors:
         raise RuntimeError(f'Could not retrieve: {", ".join(errors)}. Details: {errors}')
-    return result, datetime.now(timezone.utc).isoformat(timespec='seconds')
+    return result, datetime.now(timezone.utc).isoformat(timespec='seconds'), routes
 
 def derive(raw):
     # Treasury monthly outlays: NSA, millions. GDP: quarterly SAAR, billions.
@@ -108,7 +132,7 @@ with st.sidebar:
     st.caption('Data retrieval cached for 24 hours. Scheduled GitHub Actions refresh requires separate configuration.')
 try:
     with st.spinner('Retrieving economic data...'):
-        raw, fetched_at = fetch_all()
+        raw, fetched_at, routes = fetch_all()
     data = derive(raw)
     st.success(f'Last successful data retrieval: {fetched_at.replace("T"," ")} UTC')
     if isinstance(years, int):
@@ -129,7 +153,9 @@ try:
         records = [{'FRED series':sid,'Primary source':SOURCES[sid], 'Latest raw observation':str(s.index[-1].date()), 'Raw value':float(s.iloc[-1]),'Verify at':f'https://fred.stlouisfed.org/series/{sid}'} for sid,s in raw.items()]
         st.dataframe(pd.DataFrame(records), hide_index=True, use_container_width=True)
         st.download_button('Download raw observation checks (CSV)',pd.DataFrame(records).to_csv(index=False),'observation_checks.csv','text/csv')
-    st.caption('Data retrieved through FRED from the original agencies. Latest observation dates differ from the refresh timestamp. No values are extrapolated.')
+    st.caption('Original data providers are shown beneath charts. Retrieval uses a FRED-data mirror where available, with FRED as fallback. Latest observation dates differ from the refresh timestamp. No values are extrapolated.')
+    with st.expander('Data retrieval routes'):
+        st.json(routes)
 except Exception as exc:
     st.error(f'Data refresh failed: {exc}')
     st.info('No success timestamp is shown unless all source series have been retrieved. Please retry later.')
