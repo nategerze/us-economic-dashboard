@@ -1,6 +1,7 @@
+"""US economic dashboard: FRED API, monthly Treasury curve and bilateral real FX."""
 import json
-from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -9,159 +10,233 @@ import streamlit as st
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-st.set_page_config(page_title="U.S. Economic Dashboard", layout="wide")
-API_URL = "https://api.stlouisfed.org/fred/series/observations"
-SERIES = {
-    "GDPC1": "Real GDP", "UNRATE": "Unemployment", "PCEPI": "PCE prices",
-    "M2SL": "M2", "FEDFUNDS": "Fed funds", "DGS10": "10-year Treasury",
-    "MTSO133FMS": "Federal outlays", "GDP": "Nominal GDP", "DTWEXBGS": "Broad dollar",
-}
-SOURCES = {
-    "GDPC1": "BEA", "UNRATE": "BLS", "PCEPI": "BEA", "M2SL": "Federal Reserve",
-    "FEDFUNDS": "Federal Reserve", "DGS10": "Federal Reserve / Treasury",
-    "MTSO133FMS": "U.S. Treasury", "GDP": "BEA", "DTWEXBGS": "Federal Reserve",
+st.set_page_config(page_title='U.S. Economic Dashboard', layout='wide')
+API_URL = 'https://api.stlouisfed.org/fred/series/observations'
+BASE = ['GDPC1', 'UNRATE', 'PCEPI', 'M2SL', 'FEDFUNDS', 'DGS10']
+MATURITIES = [('1M','DGS1MO',1/12),('3M','DGS3MO',.25),('6M','DGS6MO',.5),('1Y','DGS1',1),('2Y','DGS2',2),('3Y','DGS3',3),('5Y','DGS5',5),('7Y','DGS7',7),('10Y','DGS10',10),('20Y','DGS20',20),('30Y','DGS30',30)]
+# Exchange rates: the first two are USD per foreign unit; the others foreign units per USD.
+COUNTRIES = {
+    'Euro area (EUR)': {'fx':'DEXUSEU','cpi':['CP0000EZ19M086NEST','CPALTT01EZM661S'],'usd_per_foreign':True},
+    'Japan (JPY)': {'fx':'DEXJPUS','cpi':['JPNCPIALLMINMEI','CPALTT01JPM661S'],'usd_per_foreign':False},
+    'United Kingdom (GBP)': {'fx':'DEXUSUK','cpi':['GBRCPIALLMINMEI','CPALTT01GBM661S'],'usd_per_foreign':True},
+    'China (CNY)': {'fx':'DEXCHUS','cpi':['CHNCPIALLMINMEI','CPALTT01CNM661S'],'usd_per_foreign':False},
+    'Canada (CAD)': {'fx':'DEXCAUS','cpi':['CANCPIALLMINMEI','CPALTT01CAM661S'],'usd_per_foreign':False},
 }
 DETAILS = {
-    "gdp": ("Real GDP growth", "Year over year, %", "Quarterly", "GDPC1", "BEA", "Real GDP level: (quarter / same quarter previous year - 1) x 100"),
-    "unemployment": ("Unemployment rate", "Percent", "Monthly", "UNRATE", "BLS", "Seasonally adjusted unemployment rate; no transformation"),
-    "pce": ("PCE inflation", "Year over year, %", "Monthly", "PCEPI", "BEA", "PCE price index: (month / same month previous year - 1) x 100"),
-    "m2": ("M2 money supply growth", "Year over year, %", "Monthly", "M2SL", "Federal Reserve", "Seasonally adjusted M2: (month / same month previous year - 1) x 100"),
-    "fed": ("Effective federal funds rate", "Percent", "Monthly", "FEDFUNDS", "Federal Reserve", "Monthly average of daily effective rates; no transformation"),
-    "ten": ("10-year Treasury yield", "Percent", "Daily", "DGS10", "Federal Reserve / Treasury", "Daily constant-maturity yield; no transformation"),
-    "spending": ("Total federal outlays / GDP", "Percent of GDP", "Quarterly, trailing 4 quarters", "MTSO133FMS", "U.S. Treasury / BEA", "Trailing 12-month sum of monthly Treasury outlays (millions converted to billions) / quarterly nominal GDP (annualized billions) x 100. Outlays are not seasonally adjusted; this is not an official NIPA spending share."),
-    "dollar": ("Nominal broad U.S. dollar index", "Jan 2006 = 100", "Daily", "DTWEXBGS", "Federal Reserve", "Trade-weighted nominal index; rising index indicates dollar appreciation"),
+ 'gdp':('Real GDP growth','Year over year, %','Quarterly','GDPC1','BEA','Quarterly real GDP level, change from same quarter one year earlier.'),
+ 'unemployment':('Unemployment rate','Percent','Monthly','UNRATE','BLS','Seasonally adjusted unemployment rate.'),
+ 'pce':('PCE inflation','Year over year, %','Monthly','PCEPI','BEA','PCE price index, change from same month one year earlier.'),
+ 'm2':('M2 money supply growth','Year over year, %','Monthly','M2SL','Federal Reserve','Seasonally adjusted M2, change from same month one year earlier.'),
+ 'fed':('Effective federal funds rate','Percent','Monthly','FEDFUNDS','Federal Reserve','Monthly average of effective federal funds rate.'),
+ 'ten':('10-year Treasury yield','Percent','Daily','DGS10','Federal Reserve / Treasury','Daily constant-maturity yield.'),
 }
 
-
-def get_series(sid, api_key):
+def request_series(sid, api_key, frequency=None):
     session = requests.Session()
-    retry = Retry(total=2, backoff_factor=0.5, status_forcelist=[429, 500, 502, 503, 504])
-    session.mount("https://", HTTPAdapter(max_retries=retry))
-    response = session.get(
-        API_URL,
-        params={"series_id": sid, "api_key": api_key, "file_type": "json", "observation_start": "1980-01-01"},
-        timeout=(6, 20),
-    )
+    retry = Retry(total=2, backoff_factor=.6, status_forcelist=[429,500,502,503,504])
+    session.mount('https://', HTTPAdapter(max_retries=retry))
+    params = {'series_id':sid,'api_key':api_key,'file_type':'json','observation_start':'1998-01-01'}
+    if frequency:
+        params['frequency'] = frequency
+        params['aggregation_method'] = 'avg'
+    response = session.get(API_URL, params=params, timeout=(8,22))
     response.raise_for_status()
     payload = response.json()
-    if "observations" not in payload:
-        raise ValueError(f"Unexpected FRED API response for {sid}: {str(payload)[:160]}")
-    observations = payload["observations"]
-    frame = pd.DataFrame(observations)
-    if frame.empty or not {"date", "value"}.issubset(frame.columns):
-        raise ValueError(f"No usable observations for {sid}")
-    dates = pd.to_datetime(frame["date"], errors="coerce")
-    values = pd.to_numeric(frame["value"], errors="coerce")
-    series = pd.Series(values.to_numpy(), index=dates, name=sid).dropna().sort_index()
-    series = series.loc[~series.index.isna()]
-    if series.empty:
-        raise ValueError(f"No numeric observations for {sid}")
-    return sid, series
-
+    if 'observations' not in payload:
+        raise ValueError(f'{sid}: {str(payload)[:120]}')
+    df = pd.DataFrame(payload['observations'])
+    if df.empty or not {'date','value'}.issubset(df.columns):
+        raise ValueError(f'No observations returned for {sid}')
+    s = pd.Series(pd.to_numeric(df['value'],errors='coerce').to_numpy(), index=pd.to_datetime(df['date']),name=sid).dropna().sort_index()
+    if s.empty:
+        raise ValueError(f'No numeric values for {sid}')
+    return s
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def fetch_all(api_key):
+def fetch_base(api_key):
     result, errors = {}, {}
     with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = {pool.submit(get_series, sid, api_key): sid for sid in SERIES}
-        for future in as_completed(futures):
-            sid = futures[future]
-            try:
-                key, values = future.result()
-                result[key] = values
-            except Exception as exc:
-                errors[sid] = f"{type(exc).__name__}: {exc}"
-    if errors:
-        raise RuntimeError("FRED API retrieval failed for " + ", ".join(errors) + ". Details: " + json.dumps(errors))
-    return result, datetime.now(timezone.utc).isoformat(timespec="seconds")
+        tasks = {pool.submit(request_series,sid,api_key):sid for sid in BASE}
+        for task in as_completed(tasks):
+            sid=tasks[task]
+            try: result[sid]=task.result()
+            except Exception as exc: errors[sid]=str(exc)
+    if errors: raise RuntimeError('FRED base-series retrieval failed: '+json.dumps(errors))
+    return result, datetime.now(timezone.utc).isoformat(timespec='seconds')
 
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_curve(api_key):
+    result, errors={},{}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        tasks={pool.submit(request_series,sid,api_key,'m'):sid for _,sid,_ in MATURITIES}
+        for task in as_completed(tasks):
+            sid=tasks[task]
+            try: result[sid]=task.result()
+            except Exception as exc: errors[sid]=str(exc)
+    if errors: raise RuntimeError('Yield-curve retrieval failed: '+json.dumps(errors))
+    frame=pd.concat({sid:s for sid,s in result.items()},axis=1)
+    frame.index=frame.index.to_period('M')
+    frame=frame.groupby(level=0).last().sort_index()
+    return frame, datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_fx(api_key,country):
+    config=COUNTRIES[country]
+    fx=request_series(config['fx'],api_key,'m')
+    us_cpi=request_series('CPIAUCSL',api_key)
+    last_error=''
+    foreign_cpi=None
+    used=None
+    for sid in config['cpi']:
+        try:
+            foreign_cpi=request_series(sid,api_key)
+            used=sid
+            break
+        except Exception as exc: last_error=str(exc)
+    if foreign_cpi is None:
+        raise RuntimeError(f'No working foreign CPI series for {country}: {last_error}')
+    def month_series(s):
+        t=s.copy()
+        t.index=t.index.to_period('M')
+        return t.groupby(level=0).last()
+    aligned=pd.concat({'fx':month_series(fx),'us':month_series(us_cpi),'foreign':month_series(foreign_cpi)},axis=1).dropna()
+    aligned=aligned[(aligned>0).all(axis=1)]
+    if aligned.empty: raise ValueError(f'No overlapping positive exchange-rate/CPI data for {country}')
+    nominal=1/aligned['fx'] if config['usd_per_foreign'] else aligned['fx']
+    # USD real appreciation convention: foreign currency per USD * US prices / foreign prices.
+    real=nominal*aligned['us']/aligned['foreign']
+    baseline=real.loc[(real.index>=pd.Period('2000-01','M')) & (real.index<=pd.Period('2019-12','M'))]
+    if len(baseline)<100:
+        raise ValueError(f'Insufficient data for fixed 2000-2019 historical mean ({len(baseline)} months)')
+    index=(real/baseline.mean()*100)
+    index.index=index.index.to_timestamp()
+    return index, used, datetime.now(timezone.utc).isoformat(timespec='seconds')
 
 def derive(raw):
-    monthly = raw["MTSO133FMS"]
-    counts = monthly.resample("QS").count()
-    quarterly = (monthly.resample("QS").sum() / 1000).where(counts == 3)
-    rolling = quarterly.rolling(4, min_periods=4).sum()
-    nominal = raw["GDP"].copy()
-    nominal.index = nominal.index.to_period("Q").to_timestamp(how="start")
-    spending = (rolling / nominal * 100).dropna()
-    return {
-        "gdp": raw["GDPC1"].pct_change(4, fill_method=None).mul(100).dropna(),
-        "unemployment": raw["UNRATE"],
-        "pce": raw["PCEPI"].pct_change(12, fill_method=None).mul(100).dropna(),
-        "m2": raw["M2SL"].pct_change(12, fill_method=None).mul(100).dropna(),
-        "fed": raw["FEDFUNDS"], "ten": raw["DGS10"],
-        "spending": spending, "dollar": raw["DTWEXBGS"],
-    }
+    return {'gdp':raw['GDPC1'].pct_change(4,fill_method=None).mul(100).dropna(),
+            'unemployment':raw['UNRATE'],
+            'pce':raw['PCEPI'].pct_change(12,fill_method=None).mul(100).dropna(),
+            'm2':raw['M2SL'].pct_change(12,fill_method=None).mul(100).dropna(),
+            'fed':raw['FEDFUNDS'],'ten':raw['DGS10']}
 
-
-def chart(key, data, start):
-    title, unit, frequency, sid, source, method = DETAILS[key]
-    series = data[key]
-    visible = series.loc[series.index >= pd.Timestamp(start)]
-    st.markdown(f"**{title}**")
-    st.caption(f"{unit} · {frequency}")
+def historical_chart(key,data,start):
+    title,unit,frequency,sid,source,method=DETAILS[key]
+    s=data[key]
+    visible=s.loc[s.index>=pd.Timestamp(start)]
+    st.markdown(f'**{title}**')
+    st.caption(f'{unit} · {frequency}')
     if visible.empty:
-        st.warning("No observations in the selected range")
+        st.warning('No observations in selected window')
         return
-    fig = go.Figure(go.Scatter(
-        x=visible.index, y=visible.values, mode="lines",
-        line={"color": "#3676a6", "width": 2},
-        hovertemplate="%{x|%d %b %Y}: %{y:.2f}<extra></extra>",
-    ))
-    fig.update_layout(height=205, margin=dict(l=5, r=5, t=8, b=0), showlegend=False,
-                      template="plotly_white", yaxis_title=None, xaxis_title=None)
-    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
-    latest_date, latest_value = series.index[-1], series.iloc[-1]
-    suffix = "" if key == "dollar" else "%"
-    st.markdown(f"**{latest_value:,.2f}{suffix}** · Observation: {latest_date:%d %b %Y}")
-    st.caption(f"Source: {source} · [FRED {sid}](https://fred.stlouisfed.org/series/{sid})")
-    with st.expander("Method and units"):
-        st.write(method)
-        if key == "spending":
-            st.write("Denominator: [BEA nominal GDP](https://fred.stlouisfed.org/series/GDP).")
+    fig=go.Figure(go.Scatter(x=visible.index,y=visible.values,mode='lines',line={'color':'#3676a6','width':2},hovertemplate='%{x|%b %Y}: %{y:.2f}<extra></extra>'))
+    lower=min(0.0,float(visible.min()))
+    upper=max(0.0,float(visible.max()))
+    pad=max((upper-lower)*.08,.2)
+    fig.update_yaxes(range=[lower-pad if lower<0 else 0,upper+pad],zeroline=True,zerolinecolor='#667085',zerolinewidth=1)
+    fig.update_layout(height=210,margin=dict(l=8,r=8,t=8,b=0),showlegend=False,template='plotly_white',xaxis_title=None,yaxis_title=None)
+    st.plotly_chart(fig,use_container_width=True,config={'displayModeBar':False})
+    st.markdown(f'**{s.iloc[-1]:,.2f}%** · Observation: {s.index[-1]:%d %b %Y}')
+    st.caption(f'Source: {source} · [FRED {sid}](https://fred.stlouisfed.org/series/{sid})')
+    with st.expander('Method and units'): st.write(method)
 
+def yield_curve_chart(frame):
+    st.markdown('**U.S. Treasury yield curve**')
+    st.caption('Monthly average constant-maturity yields · Percent')
+    completed=pd.Period(pd.Timestamp.now().date(),freq='M')-1
+    complete=frame.loc[frame.index<=completed]
+    needed=[sid for _,sid,_ in MATURITIES]
+    available=complete.dropna(subset=needed)
+    if available.empty:
+        st.warning('No month has all 11 maturities available.')
+        return
+    months=list(available.index)
+    chosen=st.selectbox('Yield curve observation month',months[::-1],format_func=lambda p:p.strftime('%b %Y'),key='curve_month')
+    earlier=chosen-12
+    previous=available.loc[earlier] if earlier in available.index else None
+    xs=[x for _,_,x in MATURITIES]
+    labels=[label for label,_,_ in MATURITIES]
+    ys=[float(available.loc[chosen,sid]) for _,sid,_ in MATURITIES]
+    fig=go.Figure()
+    if previous is not None:
+        fig.add_trace(go.Scatter(x=xs,y=[float(previous[sid]) for _,sid,_ in MATURITIES],mode='lines+markers',name=f'{earlier:%b %Y}',line={'color':'#9aa5b1','dash':'dash'},text=labels,hovertemplate='%{text}: %{y:.2f}%<extra>%{fullData.name}</extra>'))
+    fig.add_trace(go.Scatter(x=xs,y=ys,mode='lines+markers',name=f'{chosen:%b %Y}',line={'color':'#3676a6','width':3},text=labels,hovertemplate='%{text}: %{y:.2f}%<extra>%{fullData.name}</extra>'))
+    fig.update_xaxes(tickvals=xs,ticktext=labels,title='Maturity')
+    fig.update_yaxes(range=[min(0,min(ys),min(previous[needed]) if previous is not None else 0),max(ys+[float(previous[sid]) for sid in needed] if previous is not None else ys)*1.1],title='Yield (%)',zeroline=True)
+    fig.update_layout(height=245,margin=dict(l=5,r=5,t=12,b=10),template='plotly_white',legend={'orientation':'h','y':1.2})
+    st.plotly_chart(fig,use_container_width=True,config={'displayModeBar':False})
+    st.markdown(f'**{ys[8]:.2f}%** · 10-year yield, {chosen:%b %Y}')
+    st.caption('Source: Federal Reserve / U.S. Treasury · [FRED DGS10](https://fred.stlouisfed.org/series/DGS10) and other constant-maturity yields')
+    with st.expander('Method and units'):
+        st.write('Each point is the FRED monthly average of daily Treasury constant-maturity yields. The comparison curve is 12 months earlier when available. The most recent incomplete calendar month is excluded.')
 
-st.title("United States | Economic Dashboard")
-st.write("Economic growth, inflation, monetary and fiscal policy, and the U.S. dollar")
+def real_fx_chart(api_key,country,start):
+    st.markdown('**Bilateral real U.S. dollar exchange rate**')
+    st.caption('Index · Jan 2000–Dec 2019 average = 100 · Monthly')
+    try:
+        with st.spinner(f'Retrieving {country} exchange-rate and CPI data...'):
+            s,cpi_sid,fx_time=fetch_fx(api_key,country)
+        visible=s.loc[s.index>=pd.Timestamp(start)]
+        if visible.empty:
+            st.warning('No observations in selected window')
+            return fx_time
+        fig=go.Figure(go.Scatter(x=visible.index,y=visible.values,mode='lines',line={'color':'#3676a6','width':2},hovertemplate='%{x|%b %Y}: %{y:.2f}<extra></extra>'))
+        fig.add_hline(y=100,line_dash='dash',line_color='#777',annotation_text='Historical mean = 100')
+        lo=min(100,float(visible.min())); hi=max(100,float(visible.max()))
+        pad=max((hi-lo)*.12,2)
+        fig.update_yaxes(range=[lo-pad,hi+pad],title=None)
+        fig.update_layout(height=245,margin=dict(l=5,r=5,t=12,b=0),template='plotly_white',showlegend=False)
+        st.plotly_chart(fig,use_container_width=True,config={'displayModeBar':False})
+        st.markdown(f'**{s.iloc[-1]:.2f}** · Observation: {s.index[-1]:%b %Y}')
+        cfg=COUNTRIES[country]
+        st.caption(f'Source: Federal Reserve FX, U.S. BLS CPI, foreign CPI · [FX](https://fred.stlouisfed.org/series/{cfg["fx"]}) · [U.S. CPI](https://fred.stlouisfed.org/series/CPIAUCSL) · [Foreign CPI](https://fred.stlouisfed.org/series/{cpi_sid})')
+        with st.expander('Method and interpretation'):
+            st.write('Real USD index = (foreign currency units per USD) × (U.S. CPI / foreign CPI). For FX series quoted USD per foreign currency, invert the quote first. Rebase to the arithmetic mean over January 2000–December 2019 = 100. Higher = real USD appreciation. This is the reciprocal orientation of a real exchange rate defined as foreign goods prices relative to U.S. goods prices. CPI series may differ in seasonal adjustment and index methodology.')
+        return fx_time
+    except Exception as exc:
+        st.warning(f'Real exchange-rate chart unavailable for {country}: {exc}')
+        return None
+
+st.title('United States | Economic Dashboard')
+st.write('Economic growth, inflation, monetary policy, the Treasury yield curve, and bilateral real exchange rates')
 with st.sidebar:
-    st.header("Controls")
-    years = st.selectbox("Historical window", [5, 10, 20, "All available"], index=1)
-    if st.button("Refresh data now"):
-        fetch_all.clear()
-        st.rerun()
-    st.caption("FRED API results are cached for 24 hours. Automatic unattended scheduled refresh is not yet configured.")
-
-api_key = st.secrets.get("FRED_API_KEY")
+    st.header('Controls')
+    years=st.selectbox('Historical window',[5,10,20,'All available'],index=1)
+    country=st.selectbox('Real dollar exchange rate against',list(COUNTRIES),index=0)
+    if st.button('Refresh data now'):
+        fetch_base.clear();fetch_curve.clear();fetch_fx.clear();st.rerun()
+    st.caption('FRED API data are cached for 24 hours while the app runs. Unattended scheduled refresh still needs to be configured and verified.')
+api_key=st.secrets.get('FRED_API_KEY')
 if not api_key:
-    st.error("FRED_API_KEY is missing. Add it to this app's Streamlit Cloud Settings > Secrets.")
+    st.error('FRED_API_KEY missing. Add it to this app\'s Streamlit Cloud Secrets.')
     st.stop()
-
+start=(pd.Timestamp.now(tz='UTC').tz_localize(None)-pd.DateOffset(years=years)).date() if isinstance(years,int) else pd.Timestamp('1900-01-01').date()
 try:
-    with st.spinner("Retrieving economic data from the official FRED API..."):
-        raw, fetched_at = fetch_all(api_key)
-    data = derive(raw)
-    st.success(f"Last successful data retrieval: {fetched_at.replace('T', ' ')} UTC")
-    start = (pd.Timestamp.now(tz="UTC").tz_localize(None) - pd.DateOffset(years=years)).date() if isinstance(years, int) else pd.Timestamp("1900-01-01").date()
-    st.header("Growth, inflation & money")
-    for pair in [("gdp", "unemployment"), ("pce", "m2")]:
-        for column, key in zip(st.columns(2), pair):
-            with column:
-                chart(key, data, start)
-    st.header("Monetary policy, fiscal policy & exchange rates")
-    for pair in [("fed", "ten"), ("spending", "dollar")]:
-        for column, key in zip(st.columns(2), pair):
-            with column:
-                chart(key, data, start)
-    with st.expander("Data verification table (raw source observations)"):
-        records = [{"FRED series": sid, "Primary source": SOURCES[sid],
-                    "Latest raw observation": str(s.index[-1].date()), "Raw value": float(s.iloc[-1]),
-                    "Verify at": f"https://fred.stlouisfed.org/series/{sid}"}
-                   for sid, s in raw.items()]
-        table = pd.DataFrame(records).sort_values("FRED series")
-        st.dataframe(table, hide_index=True, use_container_width=True)
-        st.download_button("Download raw observation checks (CSV)", table.to_csv(index=False),
-                           "observation_checks.csv", "text/csv")
-    st.caption("Latest observation dates differ from retrieval time. No observations are extrapolated.")
+    with st.spinner('Retrieving U.S. economic data...'):
+        raw,base_time=fetch_base(api_key)
+    data=derive(raw)
+    st.success(f'Last successful core data retrieval: {base_time.replace("T"," ")} UTC')
+    st.header('Growth, inflation & money')
+    for pair in [('gdp','unemployment'),('pce','m2')]:
+        for col,key in zip(st.columns(2),pair):
+            with col: historical_chart(key,data,start)
+    st.header('Monetary policy, yield curve & real exchange rates')
+    for col,key in zip(st.columns(2),('fed','ten')):
+        with col: historical_chart(key,data,start)
+    left,right=st.columns(2)
+    with left:
+        try:
+            with st.spinner('Retrieving monthly Treasury yield curve...'):
+                curve,curve_time=fetch_curve(api_key)
+            yield_curve_chart(curve)
+            st.caption(f'Yield-curve data retrieved: {curve_time.replace("T"," ")} UTC')
+        except Exception as exc: st.warning(f'Yield curve unavailable: {exc}')
+    with right:
+        fx_time=real_fx_chart(api_key,country,start)
+        if fx_time: st.caption(f'Real FX data retrieved: {fx_time.replace("T"," ")} UTC')
+    with st.expander('Raw source verification: core indicators'):
+        table=pd.DataFrame([{'FRED series':sid,'Latest observation':str(s.index[-1].date()),'Value':float(s.iloc[-1]),'Verify':f'https://fred.stlouisfed.org/series/{sid}'} for sid,s in raw.items()])
+        st.dataframe(table,hide_index=True,use_container_width=True)
+        st.download_button('Download observation checks',table.to_csv(index=False),'observation_checks.csv','text/csv')
+    st.caption('Observation dates and successful retrieval timestamps are distinct. No values are extrapolated.')
 except Exception as exc:
-    st.error(f"Data refresh failed: {exc}")
-    st.info("No successful retrieval timestamp is displayed unless all nine underlying series are retrieved.")
+    st.error(f'Core data retrieval failed: {exc}')
