@@ -158,20 +158,21 @@ def yield_curve_chart(frame):
     ys=[float(available.loc[chosen,sid]) for _,sid,_ in MATURITIES]
     fig=go.Figure()
     if previous is not None:
-        fig.add_trace(go.Scatter(x=xs,y=[float(previous[sid]) for _,sid,_ in MATURITIES],mode='lines+markers',name=f'{earlier:%b %Y}',line={'color':'#9aa5b1','dash':'dash'},text=labels,hovertemplate='%{text}: %{y:.2f}%<extra>%{fullData.name}</extra>'))
-    fig.add_trace(go.Scatter(x=xs,y=ys,mode='lines+markers',name=f'{chosen:%b %Y}',line={'color':'#3676a6','width':3},text=labels,hovertemplate='%{text}: %{y:.2f}%<extra>%{fullData.name}</extra>'))
+        fig.add_trace(go.Scatter(x=xs,y=[float(previous[sid]) for _,sid,_ in MATURITIES],mode='lines+markers',name=earlier.strftime('%b %Y'),line={'color':'#9aa5b1','dash':'dash'},text=labels,hovertemplate='%{text}: %{y:.2f}%<extra>%{fullData.name}</extra>'))
+    fig.add_trace(go.Scatter(x=xs,y=ys,mode='lines+markers',name=chosen.strftime('%b %Y'),line={'color':'#3676a6','width':3},text=labels,hovertemplate='%{text}: %{y:.2f}%<extra>%{fullData.name}</extra>'))
     fig.update_xaxes(tickvals=xs,ticktext=labels,title='Maturity')
     fig.update_yaxes(range=[min(0,min(ys),min(previous[needed]) if previous is not None else 0),max(ys+[float(previous[sid]) for sid in needed] if previous is not None else ys)*1.1],title='Yield (%)',zeroline=True)
     fig.update_layout(height=245,margin=dict(l=5,r=5,t=12,b=10),template='plotly_white',legend={'orientation':'h','y':1.2})
     st.plotly_chart(fig,use_container_width=True,config={'displayModeBar':False})
-    st.markdown(f'**{ys[8]:.2f}%** · 10-year yield, {chosen:%b %Y}')
+    st.markdown(f"**{ys[8]:.2f}%** · 10-year yield, {chosen.strftime('%b %Y')}")
     st.caption('Source: Federal Reserve / U.S. Treasury · [FRED DGS10](https://fred.stlouisfed.org/series/DGS10) and other constant-maturity yields')
     with st.expander('Method and units'):
         st.write('Each point is the FRED monthly average of daily Treasury constant-maturity yields. The comparison curve is 12 months earlier when available. The most recent incomplete calendar month is excluded.')
 
-def real_fx_chart(api_key,country,start):
+def real_fx_chart(api_key,start):
     st.markdown('**Bilateral real U.S. dollar exchange rate**')
     st.caption('Index · Jan 2000–Dec 2019 average = 100 · Monthly')
+    country=st.selectbox('Compare the U.S. dollar with',list(COUNTRIES),index=0,key='fx_country')
     try:
         with st.spinner(f'Retrieving {country} exchange-rate and CPI data...'):
             s,cpi_sid,fx_time=fetch_fx(api_key,country)
@@ -181,9 +182,9 @@ def real_fx_chart(api_key,country,start):
             return fx_time
         fig=go.Figure(go.Scatter(x=visible.index,y=visible.values,mode='lines',line={'color':'#3676a6','width':2},hovertemplate='%{x|%b %Y}: %{y:.2f}<extra></extra>'))
         fig.add_hline(y=100,line_dash='dash',line_color='#777',annotation_text='Historical mean = 100')
-        lo=min(100,float(visible.min())); hi=max(100,float(visible.max()))
-        pad=max((hi-lo)*.12,2)
-        fig.update_yaxes(range=[lo-pad,hi+pad],title=None)
+        deviation=max(abs(float(visible.min())-100),abs(float(visible.max())-100))
+        half_range=max(deviation*1.12,2)
+        fig.update_yaxes(range=[100-half_range,100+half_range],title=None)
         fig.update_layout(height=245,margin=dict(l=5,r=5,t=12,b=0),template='plotly_white',showlegend=False)
         st.plotly_chart(fig,use_container_width=True,config={'displayModeBar':False})
         st.markdown(f'**{s.iloc[-1]:.2f}** · Observation: {s.index[-1]:%b %Y}')
@@ -201,7 +202,6 @@ st.write('Economic growth, inflation, monetary policy, the Treasury yield curve,
 with st.sidebar:
     st.header('Controls')
     years=st.selectbox('Historical window',[5,10,20,'All available'],index=1)
-    country=st.selectbox('Real dollar exchange rate against',list(COUNTRIES),index=0)
     if st.button('Refresh data now'):
         fetch_base.clear();fetch_curve.clear();fetch_fx.clear();st.rerun()
     st.caption('FRED API data are cached for 24 hours while the app runs. Unattended scheduled refresh still needs to be configured and verified.')
@@ -231,7 +231,7 @@ try:
             st.caption(f'Yield-curve data retrieved: {curve_time.replace("T"," ")} UTC')
         except Exception as exc: st.warning(f'Yield curve unavailable: {exc}')
     with right:
-        fx_time=real_fx_chart(api_key,country,start)
+        fx_time=real_fx_chart(api_key,start)
         if fx_time: st.caption(f'Real FX data retrieved: {fx_time.replace("T"," ")} UTC')
     with st.expander('Raw source verification: core indicators'):
         table=pd.DataFrame([{'FRED series':sid,'Latest observation':str(s.index[-1].date()),'Value':float(s.iloc[-1]),'Verify':f'https://fred.stlouisfed.org/series/{sid}'} for sid,s in raw.items()])
