@@ -23,11 +23,11 @@ COUNTRIES = {
     'Canada (CAD)': {'fx':'DEXCAUS','cpi':['CANCPIALLMINMEI','CPALTT01CAM661S'],'usd_per_foreign':False},
 }
 DETAILS = {
- 'gdp':('Real GDP growth','Year over year, %','Quarterly','GDPC1','BEA','Quarterly real GDP level, change from same quarter one year earlier.'),
+ 'gdp':('Real GDP','Year over year, %','Quarterly','GDPC1','BEA','Quarterly real GDP level, change from same quarter one year earlier.'),
  'unemployment':('Unemployment rate','Percent','Monthly','UNRATE','BLS','Seasonally adjusted unemployment rate.'),
  'pce':('PCE inflation','Year over year, %','Monthly','PCEPI','BEA','PCE price index, change from same month one year earlier.'),
- 'm2':('M2 money supply growth','Year over year, %','Monthly','M2SL','Federal Reserve','Seasonally adjusted M2, change from same month one year earlier.'),
- 'fed':('Effective federal funds rate','Percent','Monthly','FEDFUNDS','Federal Reserve','Monthly average of effective federal funds rate.'),
+ 'm2':('M2 Money Supply','Year over year, %','Monthly','M2SL','Federal Reserve','Seasonally adjusted M2, change from same month one year earlier.'),
+ 'fed':('Federal Funds Rate','Percent','Monthly','FEDFUNDS','Federal Reserve','Monthly average of effective federal funds rate.'),
  'ten':('10-year Treasury yield','Percent','Daily','DGS10','Federal Reserve / Treasury','Daily constant-maturity yield.'),
 }
 
@@ -128,7 +128,11 @@ def historical_chart(key,data,start):
     if visible.empty:
         st.warning('No observations in selected window')
         return
-    fig=go.Figure(go.Scatter(x=visible.index,y=visible.values,mode='lines',line={'color':'#3676a6','width':2},hovertemplate='%{x|%b %Y}: %{y:.2f}<extra></extra>'))
+    hover_labels = ([f'Q{date.quarter} {date.year}' for date in visible.index]
+                    if key == 'gdp' else
+                    [date.strftime('%b %Y') if frequency == 'Monthly' else date.strftime('%d %b %Y')
+                     for date in visible.index])
+    fig=go.Figure(go.Scatter(x=visible.index,y=visible.values,mode='lines',customdata=hover_labels,line={'color':'#3676a6','width':2},hovertemplate='%{customdata}: %{y:.2f}%<extra></extra>'))
     lower=min(0.0,float(visible.min()))
     upper=max(0.0,float(visible.max()))
     pad=max((upper-lower)*.08,.2)
@@ -175,7 +179,7 @@ def yield_curve_chart(frame):
         st.write('Each point is the FRED monthly average of daily Treasury constant-maturity yields. Use the comparison dropdown to select any other month with complete maturity data, or no comparison. The most recent incomplete calendar month is excluded.')
 
 def real_fx_chart(api_key,start):
-    st.markdown('**Bilateral real U.S. dollar exchange rate**')
+    st.markdown('**Real Exchange Rate vs. Major Currencies**')
     st.caption('Index · Jan 2000–Dec 2019 average = 100 · Monthly')
     country=st.selectbox('Compare the U.S. dollar with',list(COUNTRIES),index=0,key='fx_country')
     try:
