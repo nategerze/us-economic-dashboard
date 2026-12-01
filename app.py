@@ -1,5 +1,7 @@
 """US economic dashboard: FRED API, monthly Treasury curve and bilateral real FX."""
 import json
+import io
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
@@ -109,8 +111,16 @@ def fetch_fx(api_key,country):
     if len(baseline)<100:
         raise ValueError(f'Insufficient data for fixed 2000-2019 historical mean ({len(baseline)} months)')
     index=(real/baseline.mean()*100)
+    verification=aligned.copy()
+    verification.columns=['Nominal FX (source quotation)','US CPI (CPIAUCSL)',f'Foreign CPI ({used})']
+    verification['Foreign currency per USD']=nominal
+    verification['Unrebased real USD rate']=real
+    verification['2000-2019 real rate baseline mean']=float(baseline.mean())
+    verification['Real USD index (baseline mean=100)']=index
+    verification.index=verification.index.to_timestamp()
+    verification.index.name='Observation month'
     index.index=index.index.to_timestamp()
-    return index, used, datetime.now(timezone.utc).isoformat(timespec='seconds')
+    return index, used, datetime.now(timezone.utc).isoformat(timespec='seconds'), verification
 
 def derive(raw):
     return {'gdp':raw['GDPC1'].pct_change(4,fill_method=None).mul(100).dropna(),
@@ -156,6 +166,7 @@ def yield_curve_chart(frame):
         return
     months=list(available.index)
     chosen=st.selectbox('Yield curve observation month',months[::-1],format_func=lambda p:p.strftime('%b %Y'),key='curve_month')
+    st.session_state['verification_curve']=(frame,chosen)
     comparison_options=[None]+[p for p in months[::-1] if p != chosen]
     default_month=chosen-12
     default_index=comparison_options.index(default_month) if default_month in comparison_options else 0
@@ -184,7 +195,8 @@ def real_fx_chart(api_key,start):
     country=st.selectbox('Compare the U.S. dollar with',list(COUNTRIES),index=0,key='fx_country')
     try:
         with st.spinner(f'Retrieving {country} exchange-rate and CPI data...'):
-            s,cpi_sid,fx_time=fetch_fx(api_key,country)
+            s,cpi_sid,fx_time,fx_inputs=fetch_fx(api_key,country)
+        st.session_state["verification_fx"]=(country,cpi_sid,fx_time,fx_inputs)
         visible=s.loc[s.index>=pd.Timestamp(start)]
         if visible.empty:
             st.warning('No observations in selected window')
@@ -259,6 +271,54 @@ try:
         table=pd.DataFrame([{'FRED series':sid,'Latest observation':str(s.index[-1].date()),'Value':float(s.iloc[-1]),'Verify':f'https://fred.stlouisfed.org/series/{sid}'} for sid,s in raw.items()])
         st.dataframe(table,hide_index=True,use_container_width=True)
         st.download_button('Download observation checks',table.to_csv(index=False),'observation_checks.csv','text/csv')
+    st.subheader('Download verification data')
+    st.caption('One ZIP includes the original FRED observations, calculated indicators, all 11 monthly Treasury maturities for the selected curve month, and the CPI/FX inputs used for the selected currency. Choose your curve month and currency above before downloading.')
+    try:
+        def csv_bytes(df):
+            return df.to_csv(index=True).encode('utf-8-sig')
+        archive=io.BytesIO()
+        with zipfile.ZipFile(archive,'w',compression=zipfile.ZIP_DEFLATED) as z:
+            core=pd.concat({sid:series for sid,series in sorted(raw.items())},axis=1)
+            core.index.name='Observation date'
+            z.writestr('01_core_raw_FRED_series.csv',csv_bytes(core))
+            calculated=pd.concat({key:series for key,series in data.items()},axis=1)
+            calculated.index.name='Observation date'
+            z.writestr('02_calculated_dashboard_indicators.csv',csv_bytes(calculated))
+            if 'verification_curve' in st.session_state:
+                frame,chosen=st.session_state['verification_curve']
+                rows=[]
+                for label,sid,years in MATURITIES:
+                    rows.append({'Observation month':str(chosen),'Maturity':label,'FRED series':sid,
+                                 'Monthly average yield (%)':frame.loc[chosen,sid],
+                                 'Source URL':f'https://fred.stlouisfed.org/series/{sid}'})
+                z.writestr('03_selected_Treasury_yield_curve.csv',pd.DataFrame(rows).to_csv(index=False).encode('utf-8-sig'))
+                monthly=frame.copy()
+                monthly.index=monthly.index.astype(str)
+                monthly.index.name='Observation month'
+                z.writestr('04_all_monthly_Treasury_yields.csv',csv_bytes(monthly))
+            if 'verification_fx' in st.session_state:
+                country,cpi_sid,fx_time,fx_inputs=st.session_state['verification_fx']
+                z.writestr('05_selected_real_exchange_rate_inputs_and_calculation.csv',csv_bytes(fx_inputs))
+                cfg=COUNTRIES[country]
+                note=(f'Selected country: {country}\nNominal FX series: {cfg["fx"]}\n'
+                      f'Foreign CPI series: {cpi_sid}\nUS CPI series: CPIAUCSL\n'
+                      f'Source FX quotation: {"USD per foreign unit" if cfg["usd_per_foreign"] else "foreign units per USD"}\n'
+                      'Calculation: foreign units per USD * US CPI / foreign CPI.\n'
+                      'Index = 100 * unrebased real USD rate / arithmetic mean of Jan 2000-Dec 2019 real rates.\n'
+                      'Higher index = real USD appreciation.\n'
+                      f'FX data retrieval UTC: {fx_time}\n')
+                z.writestr('06_exchange_rate_method.txt',note)
+            z.writestr('README_verification.txt',
+                'Files contain observations used by this running dashboard, not independent source confirmation.\n'
+                'Compare one row per underlying FRED series against its original source.\n'
+                'Treasury curve monthly values are FRED averages of daily constant-maturity yields.\n'
+                'The selected FX file contains all monthly inputs and calculations for the country shown above.\n'
+                'The November 2026 Treasury curve becomes selectable only once November is a completed calendar month and data exist.\n'
+                f'Core retrieval UTC: {base_time}\n')
+        st.download_button('Download complete verification data (ZIP)',archive.getvalue(),
+                           file_name='us_economic_dashboard_verification.zip',mime='application/zip')
+    except Exception as exc:
+        st.warning(f'Could not assemble verification download: {exc}')
     st.caption('Observation dates and successful retrieval timestamps are distinct. No values are extrapolated.')
 except Exception as exc:
     st.error(f'Core data retrieval failed: {exc}')
