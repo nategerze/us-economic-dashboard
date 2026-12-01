@@ -213,19 +213,18 @@ def real_fx_chart(api_key,start):
 
 st.title('United States | Economic Dashboard')
 st.write('Economic growth, inflation, monetary policy, the Treasury yield curve, and bilateral real exchange rates')
-# A single start-date control for all historical time-series charts.
-# Default: ten years before today. The yield-curve snapshot selectors remain independent.
+# Default to ten years of history; users can choose a custom start date in the sidebar.
 today = pd.Timestamp.now(tz='UTC').date()
 default_start = (pd.Timestamp(today) - pd.DateOffset(years=10)).date()
-start = st.date_input(
-    'Chart start date',
-    value=default_start,
-    min_value=pd.Timestamp('1998-01-01').date(),
-    max_value=today,
-    help='Applies to the historical charts below. Treasury yield-curve comparison dates are selected separately.',
-)
 with st.sidebar:
     st.header('Controls')
+    start = st.date_input(
+        'Chart start date',
+        value=default_start,
+        min_value=pd.Timestamp('1998-01-01').date(),
+        max_value=today,
+        help='Applies to historical charts. Treasury yield-curve comparison dates are selected separately.',
+    )
     if st.button('Refresh data now'):
         fetch_base.clear();fetch_curve.clear();fetch_fx.clear();st.rerun()
     st.caption('FRED API data are cached for 24 hours while the app runs. Unattended scheduled refresh still needs to be configured and verified.')
