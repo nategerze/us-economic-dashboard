@@ -135,7 +135,8 @@ def historical_chart(key,data,start):
     fig.update_yaxes(range=[lower-pad if lower<0 else 0,upper+pad],zeroline=True,zerolinecolor='#667085',zerolinewidth=1)
     fig.update_layout(height=210,margin=dict(l=8,r=8,t=8,b=0),showlegend=False,template='plotly_white',xaxis_title=None,yaxis_title=None)
     st.plotly_chart(fig,use_container_width=True,config={'displayModeBar':False})
-    st.markdown(f'**{s.iloc[-1]:,.2f}%** · Observation: {s.index[-1]:%d %b %Y}')
+    observation = (f'Q{s.index[-1].quarter} {s.index[-1].year}' if frequency == 'Quarterly' else s.index[-1].strftime('%b %Y') if frequency == 'Monthly' else s.index[-1].strftime('%d %b %Y'))
+    st.markdown(f'**{s.iloc[-1]:,.2f}%** · Observation: {observation}')
     st.caption(f'Source: {source} · [FRED {sid}](https://fred.stlouisfed.org/series/{sid})')
     with st.expander('Method and units'): st.write(method)
 
@@ -151,8 +152,11 @@ def yield_curve_chart(frame):
         return
     months=list(available.index)
     chosen=st.selectbox('Yield curve observation month',months[::-1],format_func=lambda p:p.strftime('%b %Y'),key='curve_month')
-    earlier=chosen-12
-    previous=available.loc[earlier] if earlier in available.index else None
+    comparison_options=[None]+[p for p in months[::-1] if p != chosen]
+    default_month=chosen-12
+    default_index=comparison_options.index(default_month) if default_month in comparison_options else 0
+    earlier=st.selectbox('Compare with',comparison_options,index=default_index,format_func=lambda p: 'No comparison' if p is None else p.strftime('%b %Y'),key='curve_compare')
+    previous=available.loc[earlier] if earlier is not None else None
     xs=[x for _,_,x in MATURITIES]
     labels=[label for label,_,_ in MATURITIES]
     ys=[float(available.loc[chosen,sid]) for _,sid,_ in MATURITIES]
@@ -160,14 +164,15 @@ def yield_curve_chart(frame):
     if previous is not None:
         fig.add_trace(go.Scatter(x=xs,y=[float(previous[sid]) for _,sid,_ in MATURITIES],mode='lines+markers',name=earlier.strftime('%b %Y'),line={'color':'#9aa5b1','dash':'dash'},text=labels,hovertemplate='%{text}: %{y:.2f}%<extra>%{fullData.name}</extra>'))
     fig.add_trace(go.Scatter(x=xs,y=ys,mode='lines+markers',name=chosen.strftime('%b %Y'),line={'color':'#3676a6','width':3},text=labels,hovertemplate='%{text}: %{y:.2f}%<extra>%{fullData.name}</extra>'))
-    fig.update_xaxes(tickvals=xs,ticktext=labels,title='Maturity')
+    # Retain all eleven observations and hover labels; show only spaced-out tick labels.
+    shown={'3M','2Y','5Y','10Y','20Y','30Y'}
+    fig.update_xaxes(tickvals=[x for label,_,x in MATURITIES if label in shown],ticktext=[label for label,_,x in MATURITIES if label in shown],title='Maturity',tickangle=0)
     fig.update_yaxes(range=[min(0,min(ys),min(previous[needed]) if previous is not None else 0),max(ys+[float(previous[sid]) for sid in needed] if previous is not None else ys)*1.1],title='Yield (%)',zeroline=True)
     fig.update_layout(height=245,margin=dict(l=5,r=5,t=12,b=10),template='plotly_white',legend={'orientation':'h','y':1.2})
     st.plotly_chart(fig,use_container_width=True,config={'displayModeBar':False})
-    st.markdown(f"**{ys[8]:.2f}%** · 10-year yield, {chosen.strftime('%b %Y')}")
     st.caption('Source: Federal Reserve / U.S. Treasury · [FRED DGS10](https://fred.stlouisfed.org/series/DGS10) and other constant-maturity yields')
     with st.expander('Method and units'):
-        st.write('Each point is the FRED monthly average of daily Treasury constant-maturity yields. The comparison curve is 12 months earlier when available. The most recent incomplete calendar month is excluded.')
+        st.write('Each point is the FRED monthly average of daily Treasury constant-maturity yields. Use the comparison dropdown to select any other month with complete maturity data, or no comparison. The most recent incomplete calendar month is excluded.')
 
 def real_fx_chart(api_key,start):
     st.markdown('**Bilateral real U.S. dollar exchange rate**')
@@ -189,9 +194,14 @@ def real_fx_chart(api_key,start):
         st.plotly_chart(fig,use_container_width=True,config={'displayModeBar':False})
         st.markdown(f'**{s.iloc[-1]:.2f}** · Observation: {s.index[-1]:%b %Y}')
         cfg=COUNTRIES[country]
+        st.caption(f'Nominal FX quotation used: {COUNTRIES[country]["fx"]} · ' + ('USD per unit of foreign currency (inverted for calculation)' if cfg['usd_per_foreign'] else 'foreign currency units per USD') + '. Calculation uses foreign currency units per USD.')
         st.caption(f'Source: Federal Reserve FX, U.S. BLS CPI, foreign CPI · [FX](https://fred.stlouisfed.org/series/{cfg["fx"]}) · [U.S. CPI](https://fred.stlouisfed.org/series/CPIAUCSL) · [Foreign CPI](https://fred.stlouisfed.org/series/{cpi_sid})')
         with st.expander('Method and interpretation'):
-            st.write('Real USD index = (foreign currency units per USD) × (U.S. CPI / foreign CPI). For FX series quoted USD per foreign currency, invert the quote first. Rebase to the arithmetic mean over January 2000–December 2019 = 100. Higher = real USD appreciation. This is the reciprocal orientation of a real exchange rate defined as foreign goods prices relative to U.S. goods prices. CPI series may differ in seasonal adjustment and index methodology.')
+            st.write('The real exchange rate measures the value of the U.S. dollar relative to the selected currency, adjusted for differences in consumer prices between the two economies.')
+            st.write('**Calculation:** We express the nominal exchange rate as units of the selected foreign currency per U.S. dollar and adjust it by the ratio of U.S. CPI to foreign CPI. If the original quote is USD per foreign currency, we invert it first.')
+            st.write('**Normalization:** We rescale the resulting series so its average from January 2000 through December 2019 equals 100.')
+            st.write('**Interpretation:** Above 100 means the dollar is stronger in real terms than its 2000–2019 average; below 100 means it is weaker. A rising index indicates real U.S. dollar appreciation.')
+            st.caption('CPI series can differ in seasonal adjustment and methodology. The historical average is a comparison benchmark, not a fair-value estimate.')
         return fx_time
     except Exception as exc:
         st.warning(f'Real exchange-rate chart unavailable for {country}: {exc}')
