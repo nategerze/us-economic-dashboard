@@ -229,11 +229,11 @@ try:
         raw,base_time=fetch_base(api_key)
     data=derive(raw)
     st.success(f'Last successful core data retrieval: {base_time.replace("T"," ")} UTC')
-    st.header('Growth, inflation & money')
+    st.header('Growth & Money')
     for pair in [('gdp','unemployment'),('pce','m2')]:
         for col,key in zip(st.columns(2),pair):
             with col: historical_chart(key,data,start)
-    st.header('Monetary policy, yield curve & real exchange rates')
+    st.header('Interest & Exchange Rates')
     for col,key in zip(st.columns(2),('fed','ten')):
         with col: historical_chart(key,data,start)
     left,right=st.columns(2)
