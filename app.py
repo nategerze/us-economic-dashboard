@@ -213,9 +213,19 @@ def real_fx_chart(api_key,start):
 
 st.title('United States | Economic Dashboard')
 st.write('Economic growth, inflation, monetary policy, the Treasury yield curve, and bilateral real exchange rates')
+# A single start-date control for all historical time-series charts.
+# Default: ten years before today. The yield-curve snapshot selectors remain independent.
+today = pd.Timestamp.now(tz='UTC').date()
+default_start = (pd.Timestamp(today) - pd.DateOffset(years=10)).date()
+start = st.date_input(
+    'Chart start date',
+    value=default_start,
+    min_value=pd.Timestamp('1998-01-01').date(),
+    max_value=today,
+    help='Applies to the historical charts below. Treasury yield-curve comparison dates are selected separately.',
+)
 with st.sidebar:
     st.header('Controls')
-    years=st.selectbox('Historical window',[5,10,20,'All available'],index=1)
     if st.button('Refresh data now'):
         fetch_base.clear();fetch_curve.clear();fetch_fx.clear();st.rerun()
     st.caption('FRED API data are cached for 24 hours while the app runs. Unattended scheduled refresh still needs to be configured and verified.')
@@ -223,7 +233,6 @@ api_key=st.secrets.get('FRED_API_KEY')
 if not api_key:
     st.error('FRED_API_KEY missing. Add it to this app\'s Streamlit Cloud Secrets.')
     st.stop()
-start=(pd.Timestamp.now(tz='UTC').tz_localize(None)-pd.DateOffset(years=years)).date() if isinstance(years,int) else pd.Timestamp('1900-01-01').date()
 try:
     with st.spinner('Retrieving U.S. economic data...'):
         raw,base_time=fetch_base(api_key)
